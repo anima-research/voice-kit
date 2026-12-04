@@ -55,12 +55,22 @@ export class EnergyVad {
   private sustainedFns: Array<{ ms: number; fn: () => void; fired: boolean }> = [];
 
   constructor(opts: EnergyVadOptions) {
+    if (!Number.isFinite(opts.rateHz) || opts.rateHz <= 0) {
+      throw new RangeError(`EnergyVad: invalid rateHz ${opts.rateHz}`);
+    }
+    const channels = opts.channels ?? 1;
+    if (!Number.isInteger(channels) || channels < 1) {
+      throw new RangeError(`EnergyVad: invalid channels ${channels}`);
+    }
     this.rateHz = opts.rateHz;
-    this.channels = opts.channels ?? 1;
+    this.channels = channels;
     this.thresholdDb = opts.thresholdDb ?? -45;
     this.onsetMs = opts.onsetMs ?? 60;
     this.hangoverMs = opts.hangoverMs ?? 300;
     this.frameBytes = Math.floor((this.rateHz * FRAME_MS) / 1000) * this.channels * 2;
+    if (this.frameBytes <= 0) {
+      throw new RangeError(`EnergyVad: rateHz ${opts.rateHz} too low for ${FRAME_MS}ms frames`);
+    }
   }
 
   get speaking(): boolean { return this._speaking; }

@@ -23,13 +23,26 @@ interface WireAlignment {
   charDurationsMs?: number[];
 }
 
+const URL_BASE = 'wss://api.elevenlabs.io/v1/text-to-speech';
+
+export interface ElevenLabsTtsOptions {
+  /** Override WebSocket base URL (regional endpoints or test mocks). */
+  wsBase?: string;
+  /** Custom WebSocket factory (primarily for tests). */
+  createWebSocket?: (url: string, opts: { headers: Record<string, string> }) => WebSocket;
+}
+
 export class ElevenLabsTtsProvider implements TtsProvider {
   readonly name = 'elevenlabs';
   readonly outputRateHz = 44100;
-  constructor(private apiKey: string, private defaultModel = 'eleven_multilingual_v2') {}
+  constructor(
+    private apiKey: string,
+    private defaultModel = 'eleven_multilingual_v2',
+    private providerOpts: ElevenLabsTtsOptions = {},
+  ) {}
 
   openStream(voice: TtsVoice): TtsStream {
-    return new ElevenStream(this.apiKey, voice, voice.model ?? this.defaultModel);
+    return new ElevenStream(this.apiKey, voice, voice.model ?? this.defaultModel, this.providerOpts);
   }
 }
 
@@ -41,20 +54,30 @@ class ElevenStream implements TtsStream {
   private endFns: Array<() => void> = [];
   private errorFns: Array<(e: Error) => void> = [];
   private first = true;
+  private ended = false;
+  private endEmitted = false;
   private aborted = false;
   /** Cumulative audio already emitted, ms — the re-base offset for
    *  chunk-relative alignment times. 44.1k mono PCM16: bytes/2/44.1 = ms. */
   private audioMs = 0;
 
-  constructor(apiKey: string, voice: TtsVoice, model: string) {
-    const url = `wss://api.elevenlabs.io/v1/text-to-speech/${voice.voiceId}/stream-input` +
+  constructor(apiKey: string, voice: TtsVoice, model: string, providerOpts: ElevenLabsTtsOptions) {
+    const base = providerOpts.wsBase ?? process.env.ELEVENLABS_WS_BASE ?? URL_BASE;
+    const url = `${base}/${encodeURIComponent(voice.voiceId)}/stream-input` +
       `?model_id=${encodeURIComponent(model)}&output_format=pcm_44100`;
-    this.ws = new WebSocket(url, { headers: { 'xi-api-key': apiKey } });
+    const wsOpts = { headers: { 'xi-api-key': apiKey } };
+    this.ws = providerOpts.createWebSocket ? providerOpts.createWebSocket(url, wsOpts) : new WebSocket(url, wsOpts);
     this.ready = new Promise((res, rej) => {
       this.ws.once('open', res);
       this.ws.once('error', rej);
     });
-    this.ready.catch((e) => this.emitError(e as Error));
+    this.ready.catch(() => { /* surfaced via the persistent handler below */ });
+    // Persistent handler: pre-open failures AND mid-stream socket errors both
+    // surface via onError; without this, a post-open error event crashes the
+    // process (EventEmitter unhandled 'error').
+    this.ws.on('error', (e) => {
+      if (!this.aborted) this.emitError(e as Error);
+    });
 
     const settings = voice.settings ?? {};
     this.voiceSettings = {
@@ -89,7 +112,8 @@ class ElevenStream implements TtsStream {
         this.audioMs += pcm.length / 2 / 44.1; // PCM16 mono 44.1k
         for (const fn of this.audioFns) { try { fn(pcm); } catch { /* consumer's */ } }
       }
-      if (msg.isFinal) {
+      if (msg.isFinal && !this.endEmitted) {
+        this.endEmitted = true;
         for (const fn of this.endFns) { try { fn(); } catch { /* consumer's */ } }
         try { this.ws.close(); } catch { /* fine */ }
       }
@@ -100,14 +124,15 @@ class ElevenStream implements TtsStream {
   private voiceSettings: Record<string, number>;
 
   sendText(delta: string): void {
-    if (this.aborted || !delta) return;
+    if (this.aborted || this.ended || !delta) return;
     const payload: Record<string, unknown> = { text: delta, try_trigger_generation: true };
     if (this.first) { this.first = false; payload.voice_settings = this.voiceSettings; }
     this.send(payload);
   }
 
   end(): void {
-    if (this.aborted) return;
+    if (this.aborted || this.ended) return;
+    this.ended = true;
     this.send({ text: '' });
   }
 
@@ -124,14 +149,15 @@ class ElevenStream implements TtsStream {
   /**
    * Re-base offset for a message's char times. Chunk-relative times start
    * near 0 on every message; stream-absolute times start near our cumulative
-   * audio count. So: first char time within 100 ms of cumulative → already
-   * absolute (base 0); otherwise chunk-relative (base = cumulative). On the
-   * very first chunk both readings coincide at 0 and either branch is
-   * correct. Verify against live wire when convenient; both shapes have been
-   * seen in the wild across ElevenLabs API revisions.
+   * audio count. If `firstCharMs` is closer to `audioMs` than to 0 (and within
+   * 100 ms of `audioMs`), treat it as already stream-absolute (base 0);
+   * otherwise treat it as chunk-relative (base = `audioMs`). On the very first
+   * chunk (`audioMs === 0`), both readings coincide at 0.
    */
   private alignmentBase(firstCharMs: number): number {
-    if (Math.abs(firstCharMs - this.audioMs) <= 100) return 0;
+    if (this.audioMs === 0) return 0;
+    const distToCumulative = Math.abs(firstCharMs - this.audioMs);
+    if (distToCumulative <= 100 && distToCumulative < firstCharMs) return 0;
     return this.audioMs;
   }
 
