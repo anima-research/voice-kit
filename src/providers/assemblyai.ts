@@ -55,6 +55,7 @@ class AssemblyAiSession implements SttSession {
   /** Latest text per turn, for re-emitting speaker revisions at close. */
   private turnText = new Map<number, string>();
   private terminated = false;
+  private closeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(apiKey: string, model: string, private opts: SttSessionOptions) {
     this.chunkBytes = Math.floor((opts.sampleRateHz * 2 * CHUNK_MS) / 1000);
@@ -79,6 +80,9 @@ class AssemblyAiSession implements SttSession {
     // surface via onError; without this, a post-open error event crashes the
     // process (EventEmitter unhandled 'error').
     this.ws.on('error', (e) => this.emitError(e as Error));
+    this.ws.once('close', () => {
+      if (this.closeTimer) { clearTimeout(this.closeTimer); this.closeTimer = null; }
+    });
 
     this.ws.on('message', (raw) => {
       let msg: Record<string, unknown>;
@@ -131,6 +135,7 @@ class AssemblyAiSession implements SttSession {
           return;
         }
         case 'Termination':
+          if (this.closeTimer) { clearTimeout(this.closeTimer); this.closeTimer = null; }
           try { this.ws.close(); } catch { /* fine */ }
           return;
         case 'Error':
@@ -169,7 +174,11 @@ class AssemblyAiSession implements SttSession {
     // rides in here) → Termination closes the socket in the handler above.
     this.sendJson({ type: 'Terminate' });
     // Safety net if Termination never arrives (unclean server): force-close.
-    setTimeout(() => { try { this.ws.close(); } catch { /* fine */ } }, 10_000);
+    this.closeTimer = setTimeout(() => {
+      this.closeTimer = null;
+      try { this.ws.close(); } catch { /* fine */ }
+    }, 10_000);
+    this.closeTimer.unref?.();
   }
 
   onTranscript(fn: (t: SttTranscript) => void): void { this.transcriptFns.push(fn); }

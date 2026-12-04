@@ -16,15 +16,26 @@ import type { SttProvider, SttSession, SttSessionOptions, SttTranscript } from '
 const URL_BASE = 'wss://api.elevenlabs.io/v1/speech-to-text/realtime';
 const SUPPORTED_RATES = new Set([8000, 16000, 22050, 24000, 44100, 48000]);
 
+export interface ScribeProviderOptions {
+  /** Override WebSocket endpoint (regional endpoints or test mocks). */
+  wsBase?: string;
+  /** Custom WebSocket factory (primarily for tests). */
+  createWebSocket?: (url: string, opts: { headers: Record<string, string> }) => WebSocket;
+  /** Rollover delay after commit() so post-commit transcripts revise the same id (default 1500 ms). */
+  commitRolloverMs?: number;
+  /** Drain window on close() before closing the socket (default 5000 ms). */
+  closeDrainMs?: number;
+}
+
 export class ScribeSttProvider implements SttProvider {
   readonly name = 'scribe';
-  constructor(private apiKey: string) {}
+  constructor(private apiKey: string, private providerOpts: ScribeProviderOptions = {}) {}
 
   openSession(opts: SttSessionOptions): SttSession {
     if (!SUPPORTED_RATES.has(opts.sampleRateHz)) {
       throw new Error(`scribe: unsupported sample rate ${opts.sampleRateHz}`);
     }
-    return new ScribeSession(this.apiKey, opts);
+    return new ScribeSession(this.apiKey, opts, this.providerOpts);
   }
 }
 
@@ -38,15 +49,24 @@ class ScribeSession implements SttSession {
   private startedAt = Date.now();
   private firstChunkSent = false;
   private closed = false;
+  private commitTimer: ReturnType<typeof setTimeout> | null = null;
+  private closeTimer: ReturnType<typeof setTimeout> | null = null;
+  private commitRolloverMs: number;
+  private closeDrainMs: number;
 
-  constructor(private apiKey: string, private opts: SttSessionOptions) {
+  constructor(private apiKey: string, private opts: SttSessionOptions, providerOpts: ScribeProviderOptions) {
+    this.commitRolloverMs = providerOpts.commitRolloverMs ?? 1500;
+    this.closeDrainMs = providerOpts.closeDrainMs ?? 5000;
     const params = new URLSearchParams({
       model_id: 'scribe_v2_realtime',
       audio_format: `pcm_${opts.sampleRateHz}`,
       commit_strategy: 'vad', // backstop; commit() is the authoritative boundary
     });
     if (opts.language) params.set('language_code', opts.language);
-    this.ws = new WebSocket(`${URL_BASE}?${params}`, { headers: { 'xi-api-key': apiKey } });
+    const base = providerOpts.wsBase ?? process.env.SCRIBE_WS_BASE ?? URL_BASE;
+    const url = `${base}?${params}`;
+    const wsOpts = { headers: { 'xi-api-key': apiKey } };
+    this.ws = providerOpts.createWebSocket ? providerOpts.createWebSocket(url, wsOpts) : new WebSocket(url, wsOpts);
     this.ready = new Promise((res, rej) => {
       this.ws.once('open', res);
       this.ws.once('error', rej);
@@ -56,6 +76,7 @@ class ScribeSession implements SttSession {
     // surface via onError; without this, a post-open error event crashes the
     // process (EventEmitter unhandled 'error').
     this.ws.on('error', (e) => this.emitError(e as Error));
+    this.ws.once('close', () => this.clearTimers());
 
     this.ws.on('message', (raw) => {
       let msg: { message_type?: string; text?: string; error?: string };
@@ -81,6 +102,7 @@ class ScribeSession implements SttSession {
   }
 
   sendAudio(pcm: Buffer): void {
+    if (this.closed) return;
     const payload: Record<string, unknown> = {
       message_type: 'input_audio_chunk',
       audio_base_64: pcm.toString('base64'),
@@ -95,6 +117,14 @@ class ScribeSession implements SttSession {
   }
 
   commit(): void {
+    if (this.closed) return;
+    // If a prior commit rollover is still pending, settle it before starting the next cycle.
+    if (this.commitTimer) {
+      clearTimeout(this.commitTimer);
+      this.commitTimer = null;
+      this.finishCycle(`u${this.utterN}`);
+    }
+
     this.send({
       message_type: 'input_audio_chunk',
       audio_base_64: '',
@@ -109,25 +139,40 @@ class ScribeSession implements SttSession {
       this.emit({ utteranceId: id, text: this.committedText, final: true, startedAt: this.startedAt });
     }
     // Delay the cycle rollover so the post-commit transcript revises the SAME id.
-    setTimeout(() => {
-      if (this.committedText) {
-        this.emit({ utteranceId: id, text: this.committedText, final: true, startedAt: this.startedAt });
-      }
-      this.utterN++;
-      this.committedText = '';
-      this.startedAt = Date.now();
-    }, 1500);
+    this.commitTimer = setTimeout(() => {
+      this.commitTimer = null;
+      this.finishCycle(id);
+    }, this.commitRolloverMs);
+    this.commitTimer.unref?.();
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
     // let trailing transcripts drain before the socket drops
-    setTimeout(() => { try { this.ws.close(); } catch { /* fine */ } }, 5000);
+    this.closeTimer = setTimeout(() => {
+      this.closeTimer = null;
+      try { this.ws.close(); } catch { /* fine */ }
+    }, this.closeDrainMs);
+    this.closeTimer.unref?.();
   }
 
   onTranscript(fn: (t: SttTranscript) => void): void { this.transcriptFns.push(fn); }
   onError(fn: (e: Error) => void): void { this.errorFns.push(fn); }
+
+  private finishCycle(id: string): void {
+    if (this.committedText) {
+      this.emit({ utteranceId: id, text: this.committedText, final: true, startedAt: this.startedAt });
+    }
+    this.utterN++;
+    this.committedText = '';
+    this.startedAt = Date.now();
+  }
+
+  private clearTimers(): void {
+    if (this.commitTimer) { clearTimeout(this.commitTimer); this.commitTimer = null; }
+    if (this.closeTimer) { clearTimeout(this.closeTimer); this.closeTimer = null; }
+  }
 
   private send(payload: Record<string, unknown>): void {
     void this.ready.then(() => {
